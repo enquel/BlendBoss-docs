@@ -5,7 +5,7 @@ title: BlendBoss Documentation
 
 [Home](./) · [API reference](api.html) · Support: [Discord](https://discord.gg/VNmNpzVAEB)
 
-Version 1.0 · Unreal Engine 5.6, 5.7 and 5.8 · Windows (Win64)
+Version 1.0.1 · Unreal Engine 5.6, 5.7 and 5.8 · Windows (Win64)
 
 ---
 
@@ -43,6 +43,8 @@ looks at meshes only, not at tags, movable or very small objects, or excluded cl
   renderer can tell them apart. Touching neighbours get different values.
 - These values are set at runtime and are **never saved**. Before a level or actor is saved, the original values are put
   back; BlendBoss applies its own again right after.
+- A mesh with Nanite displacement gets its value through a hidden copy without the displacement, because that is much cheaper to
+  draw. The copy exists at runtime only and is never saved; your mesh and its material stay as they are.
 - A render pass finds the seams between objects and mirrors the other object's surface (base colour, normal,
   roughness, metallic, emissive) across them **before lighting**, so the blended band is lit like the rest of the
   surface. The smaller object blends into the larger one; the landscape is always the base.
@@ -90,6 +92,7 @@ Project Settings > Plugins > BlendBoss. The defaults work for most projects.
 | `r.BlendBoss.Quality` | -1 project setting, 0 off, 1 Low, 2 Medium, 3 High |
 | `r.BlendBoss.BeforeLighting` | 1 blend surfaces before lighting where possible, 0 always blend the lit image |
 | `r.BlendBoss.Spread` | -1 project setting, 0 off, 1 Subtle, 2 Medium, 3 Strong |
+| `r.BlendBoss.StandIns` | 1 mark meshes with Nanite displacement through a plain hidden copy, 0 mark the mesh itself: exact, much slower. Switch blending off and on after a change |
 | `r.BlendBoss.Debug` | 0 off, 1 object ids, 2 seam tiles, 3 blend weight, 4 distance to seam |
 
 The editor's play toolbar has a **BlendBoss** menu with the on/off switch, the strength (Spread), the mode, quality and debug
@@ -125,13 +128,36 @@ Substrate), Spread on Medium, three views filled with rocks and cliffs, TSR at i
 
 | | 2560x1440 | 3840x2160 |
 |---|---|---|
-| Low | 0.50 to 0.63 ms | 0.62 to 0.81 ms |
-| Medium | 0.50 to 0.73 ms | 0.71 to 0.99 ms |
-| High | 0.68 to 0.94 ms | 0.97 to 1.38 ms |
-| Custom depth for the blended meshes, on top | 0.31 to 0.37 ms | 0.37 to 0.46 ms |
+| Low | 0.50 to 0.66 ms | 0.64 to 0.83 ms |
+| Medium | 0.56 to 0.75 ms | 0.73 to 1.00 ms |
+| High | 0.69 to 0.96 ms | 0.97 to 1.39 ms |
+| Custom depth for the blended meshes, on top | 0.33 to 0.39 ms | 0.40 to 0.49 ms |
 
-Game thread, level with 4000 touching meshes that all appear in one frame: the work is spread over about 75 frames, at most
-1.7 ms in one frame. One mesh added or removed in that level: 0.5 to 0.75 ms, after the refresh delay.
+**Nanite displacement (tessellation).** Drawing displaced meshes into custom depth a second time is expensive, so BlendBoss draws a
+plain hidden copy there instead. A heavy test scene, a displaced Nanite landscape of 12 cm with 400 displaced rocks, Medium
+quality, everything BlendBoss adds, custom depth included:
+
+| | near view | far view |
+|---|---|---|
+| 2560x1440 | 1.4 ms | 1.6 ms |
+| 3840x2160 | 1.8 ms | |
+
+Without these copies (version 1.0.0, or `r.BlendBoss.StandIns 0`) the same views cost 7.7 and 6.9 ms at 2560x1440. The copies
+are not drawn in scene captures.
+
+**Tessellated landscape and still 7 ms or more?** Check whether the landscape material uses World Position Offset or Pixel Depth
+Offset. If it does, BlendBoss cannot use its cheap copy and draws the ground in full. The landscape weather function of Ultra Dynamic Sky
+(`Dynamic_Landscape_Weather_Effects_V2`) adds both unless its input "For Nanite Tessellation" is True. With that input on, it gives
+footprints and the height of snow and dust only as Displacement: connect that output to your material, or they may be missing.
+
+In a test level of our own game, with a tessellated Nanite landscape and selected cliffs set to blend (Only What I Pick), this took the GPU
+passes of blending, custom depth included, from 7.5 to 13.0 ms down to 1.2 to 1.9 ms across eight views (Medium quality, RTX 4060 Ti,
+1797x1085, play mode in the editor, one GPU profile per view). The eight still views looked the same; we did not compare footprints, and we did not measure
+Automatic mode in that level.
+
+Game thread, level with 4000 touching meshes that all appear in one frame: the work is spread over about 75 frames, usually at most
+1.7 ms in one frame; in most runs a single frame took about 5 ms. One mesh added or removed in that level: 0.5 to 0.9 ms, after the
+refresh delay.
 
 ## Your own custom stencil
 - **If your project already uses stencil values from 222 to 254, move Stencil Base before you open your levels.** BlendBoss
@@ -148,6 +174,13 @@ Game thread, level with 4000 touching meshes that all appear in one frame: the w
   move the effect's objects to values outside BlendBoss's range.
 
 ## Limits
+- Nanite displacement: the seam is estimated from the plain copy. Close up, single darker pixels can stay along a seam, and they can
+  flicker a little in motion. `r.BlendBoss.StandIns 0` is exact and much slower.
+- An object that does not blend, but is closer to a displaced surface than the height of the displacement (at most 50 cm), for example a
+  foot on the ground, can be taken for that surface. The same can happen at a plain mesh that shares its value with a displaced one.
+- Movable meshes, and displaced materials that are masked, two-sided, move their vertices (World Position Offset) or use Pixel
+  Depth Offset, get no plain copy and are still drawn in full into custom depth, at the cost of version 1.0.0. The same goes for a
+  landscape with such a material; see [Cost](#cost).
 - Screen space: the blend fades when something hides the other side of the seam, or at the screen edge.
 - The lit-image path looks weaker, and a strong lighting difference across the seam can show.
 - In a packaged game the Automatic mode reads a mesh's shape from its collision triangles. A mesh without them (for example
@@ -161,7 +194,7 @@ Game thread, level with 4000 touching meshes that all appear in one frame: the w
 - Baked lighting is not blended, so an edge in a lightmap can stay visible at the seam.
 - Translucent surfaces are not blended.
 - The wide layer sees only what is on screen: when something passes in front of a seam, the colour above it can recede.
-- The wide layer is off in orthographic views.
+- The wide layer is off in orthographic views, and seams of meshes with Nanite displacement are less exact there.
 - Real shadows under overhanging rocks stay dark; BlendBoss does not change lighting.
 - Instances inside one instanced static mesh (ISM/HISM, PCG output) share one value: they blend with other objects,
   not with each other.
